@@ -1,0 +1,19 @@
+# Streamlit secrets（APIキー等。絶対コミット禁止）
+.streamlit/secrets.toml
+
+# 環境変数
+.env
+.env.*
+
+# ローカル開発用 SQLite と保存画像（レシート＝個人の金銭情報）
+receipt_database.db
+images/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# macOS
+.DS_Store
