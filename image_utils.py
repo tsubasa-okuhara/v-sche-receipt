@@ -148,73 +148,113 @@ def compute_hash(image_bytes: bytes) -> str:
     return hashlib.sha256(image_bytes).hexdigest()
 
 
-def save_image(image_bytes: bytes, receipt_id: int) -> str:
-    """
-    画像を保存（YYYY/MM フォルダ構造）
+# ============================================================
+# 画像の保存先
+#   本番 (Supabase 設定あり): Supabase Storage の非公開バケット
+#   ローカル開発 (設定なし): images/ フォルダ
+#
+# Streamlit Cloud のディスクは再起動で消えるため、本番では
+# 必ず Storage に保存する（2026-12-22 画像消失の修正）。
+# image_path には Storage の場合 "sb://<バケット>/<パス>" を入れる。
+# ============================================================
 
-    Args:
-        image_bytes: 画像のバイナリデータ
-        receipt_id: レシートID
+STORAGE_BUCKET = "receipt-images"
+STORAGE_PREFIX = "sb://"
 
-    Returns:
-        保存されたファイルのパス（相対パス）
+
+def _guess_image_type(image_bytes: bytes) -> Tuple[str, str]:
+    """画像の先頭バイトから (拡張子, content-type) を返す"""
+    if image_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png", "image/png"
+    return "jpg", "image/jpeg"
+
+
+def _storage_client():
+    """Supabase クライアント（設定が無ければ None）"""
+    from database import _get_supabase_client
+    return _get_supabase_client()
+
+
+def _ensure_bucket(client) -> None:
+    """非公開バケットが無ければ作る"""
+    try:
+        client.storage.get_bucket(STORAGE_BUCKET)
+    except Exception:
+        client.storage.create_bucket(STORAGE_BUCKET, options={"public": False})
+
+
+def build_storage_path(image_bytes: bytes, now: Optional[datetime] = None) -> str:
+    """Storage 内のパス: YYYY/MM/receipt_<日時>_<ハッシュ先頭12桁>.<拡張子>"""
+    now = now or datetime.now()
+    ext, _ = _guess_image_type(image_bytes)
+    short_hash = compute_hash(image_bytes)[:12]
+    return f"{now.strftime('%Y/%m')}/receipt_{now.strftime('%Y%m%d_%H%M%S')}_{short_hash}.{ext}"
+
+
+def save_image(image_bytes: bytes, receipt_id: int, client=None) -> str:
     """
-    # 現在日時からフォルダ構造を作成
+    画像を保存して、receipts.image_path に入れる文字列を返す。
+
+    Supabase が使えるときは Storage に保存する。失敗したら例外を投げる
+    （黙ってローカルに保存すると、また画像が消えるため）。
+    """
+    client = client if client is not None else _storage_client()
+
+    if client is not None:
+        path = build_storage_path(image_bytes)
+        _, content_type = _guess_image_type(image_bytes)
+        _ensure_bucket(client)
+        client.storage.from_(STORAGE_BUCKET).upload(
+            path, image_bytes, {"content-type": content_type, "upsert": "false"}
+        )
+        return f"{STORAGE_PREFIX}{STORAGE_BUCKET}/{path}"
+
+    # ---- ローカル開発用 ----
     now = datetime.now()
-    year_month = now.strftime('%Y/%m')
-    image_dir = Path('images') / year_month
-
-    # ディレクトリを作成
+    image_dir = Path('images') / now.strftime('%Y/%m')
     image_dir.mkdir(parents=True, exist_ok=True)
-
-    # ファイル名を生成（receipt_id_timestamp.jpg）
-    timestamp = now.strftime('%Y%m%d_%H%M%S')
-    filename = f"receipt_{receipt_id}_{timestamp}.jpg"
-    filepath = image_dir / filename
-
-    # 画像を保存
+    ext, _ = _guess_image_type(image_bytes)
+    filepath = image_dir / f"receipt_{receipt_id}_{now.strftime('%Y%m%d_%H%M%S')}.{ext}"
     with open(filepath, 'wb') as f:
         f.write(image_bytes)
-
-    # 相対パスを返す
     return str(filepath)
 
 
 def get_image_path(relative_path: str) -> Optional[Path]:
-    """
-    画像の絶対パスを取得
-
-    Args:
-        relative_path: 相対パス
-
-    Returns:
-        絶対Pathオブジェクト、ファイルが存在しない場合はNone
-    """
+    """ローカル保存画像の Path（無ければ None）"""
     filepath = Path(relative_path)
-
     if filepath.exists():
         return filepath
-
     return None
 
 
-def load_image_for_display(relative_path: str) -> Optional[Image.Image]:
-    """
-    表示用に画像をロード
-
-    Args:
-        relative_path: 相対パス
-
-    Returns:
-        PILイメージオブジェクト、存在しない場合はNone
-    """
-    filepath = get_image_path(relative_path)
-
+def load_image_bytes(image_path: str, client=None) -> Optional[bytes]:
+    """image_path から画像のバイト列を読む（Storage・ローカル両対応）"""
+    if not image_path:
+        return None
+    if image_path.startswith(STORAGE_PREFIX):
+        bucket, _, path = image_path[len(STORAGE_PREFIX):].partition("/")
+        client = client if client is not None else _storage_client()
+        if client is None:
+            return None
+        try:
+            return client.storage.from_(bucket).download(path)
+        except Exception as e:
+            print(f"Storage 画像読み込みエラー: {e}")
+            return None
+    filepath = get_image_path(image_path)
     if filepath is None:
         return None
+    return filepath.read_bytes()
 
+
+def load_image_for_display(relative_path: str) -> Optional[Image.Image]:
+    """表示用に画像をロード（無ければ None）"""
+    data = load_image_bytes(relative_path)
+    if data is None:
+        return None
     try:
-        return Image.open(filepath)
+        return Image.open(io.BytesIO(data))
     except Exception as e:
         print(f"画像ロードエラー: {str(e)}")
         return None
